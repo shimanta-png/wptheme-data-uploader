@@ -89,8 +89,15 @@ class WPTDU_Importer {
 		$site    = $this->json( $this->base . '/site.json' );
 		$options = $this->json( $this->base . '/options.json' );
 		$menus   = $this->json( $this->base . '/menus.json' );
+		$terms   = $this->json( $this->base . '/terms.json' );
 		$items   = array();
-		$bad     = $site === false || $options === false || $menus === false;
+		$bad     = $site === false || $options === false || $menus === false || $terms === false;
+		foreach ( $terms ? array_keys( $terms ) : array() as $tax ) {
+			if ( ! taxonomy_exists( $tax ) ) {
+				$this->say( 'error', "terms.json: taxonomy \"$tax\" is not registered. Is the right theme active?" );
+				$bad = true;
+			}
+		}
 		foreach ( glob( $this->base . '/content/*.json' ) as $file ) {
 			$data = $this->json( $file );
 			if ( $data === false ) { $bad = true; continue; }
@@ -108,6 +115,9 @@ class WPTDU_Importer {
 		}
 		if ( $bad ) { $this->say( 'error', 'Fix the errors above. Nothing was imported.' ); return; }
 
+		// Terms first, so posts can be assigned to them.
+		if ( $terms ) $this->fill_terms( $terms );
+
 		// Pass 1: create all posts, so they can reference each other.
 		foreach ( $items as $item ) $this->upsert_post( $item );
 
@@ -121,6 +131,35 @@ class WPTDU_Importer {
 		if ( $menus ) $this->fill_menus( $menus );
 		flush_rewrite_rules();
 		$this->say( 'ok', 'Import finished.' );
+	}
+
+	private function fill_terms( $all ) {
+		foreach ( $all as $tax => $terms ) {
+			foreach ( $terms as $t ) {
+				if ( empty( $t['slug'] ) || empty( $t['name'] ) ) {
+					$this->say( 'warn', "terms.json: a term in $tax has no slug or name, skipped" );
+					continue;
+				}
+				$key      = "$tax/{$t['slug']}";
+				$existing = get_term_by( 'slug', $t['slug'], $tax );
+				if ( $existing && ! $this->overwrite ) { $this->say( 'skip', "term $key already exists" ); continue; }
+				$parent = ! empty( $t['parent'] ) ? get_term_by( 'slug', $t['parent'], $tax ) : false;
+				$args   = array(
+					'slug' => $t['slug'], 'name' => wp_slash( $t['name'] ),
+					'description' => wp_slash( $t['description'] ?? '' ), 'parent' => $parent ? $parent->term_id : 0,
+				);
+				$res = $existing ? wp_update_term( $existing->term_id, $tax, $args ) : wp_insert_term( $args['name'], $tax, $args );
+				if ( is_wp_error( $res ) ) { $this->say( 'error', "term $key: " . $res->get_error_message() ); continue; }
+				if ( ! empty( $t['fields'] ) ) {
+					$map = $this->field_map( array( 'taxonomy' => $tax ) );
+					foreach ( $t['fields'] as $name => $value ) {
+						if ( ! isset( $map[ $name ] ) ) { $this->say( 'warn', "term $key: no ACF field \"$name\"" ); continue; }
+						update_field( $map[ $name ], wp_slash( $this->resolve( $value ) ), 'term_' . $res['term_id'] );
+					}
+				}
+				$this->say( 'ok', "term $key" );
+			}
+		}
 	}
 
 	private function upsert_post( $item ) {
@@ -164,6 +203,15 @@ class WPTDU_Importer {
 		if ( ! empty( $item['featured_image'] ) ) {
 			$img = $this->resolve( $item['featured_image'] );
 			if ( $img ) set_post_thumbnail( $id, $img );
+		}
+		foreach ( $item['terms'] ?? array() as $tax => $slugs ) {
+			$ids = array();
+			foreach ( (array) $slugs as $slug ) {
+				$term = taxonomy_exists( $tax ) ? get_term_by( 'slug', $slug, $tax ) : false;
+				if ( $term ) $ids[] = $term->term_id;
+				else $this->say( 'warn', "$key: term \"$tax/$slug\" not found" );
+			}
+			if ( $ids ) wp_set_object_terms( $id, $ids, $tax );
 		}
 		if ( ! empty( $item['fields'] ) ) {
 			$map = $this->field_map( array( 'post_id' => $id ) );
@@ -263,12 +311,18 @@ class WPTDU_Importer {
 		return $found ? $found[0]->ID : 0;
 	}
 
-	/** Replace @media:, @id:, @url: tokens, recursively. */
+	/** Replace @media:, @id:, @term:, @url: tokens, recursively. */
 	private function resolve( $value ) {
 		if ( is_array( $value ) ) return array_map( array( $this, 'resolve' ), $value );
 		if ( ! is_string( $value ) ) return $value;
 		if ( strpos( $value, '@media:' ) === 0 ) return $this->import_media( substr( $value, 7 ) );
 		if ( strpos( $value, '@id:' ) === 0 ) return $this->find_id( substr( $value, 4 ) );
+		if ( strpos( $value, '@term:' ) === 0 ) {
+			list( $tax, $slug ) = array_pad( explode( '/', substr( $value, 6 ), 2 ), 2, '' );
+			$term = taxonomy_exists( $tax ) ? get_term_by( 'slug', $slug, $tax ) : false;
+			if ( ! $term ) $this->say( 'warn', "term \"$tax/$slug\" not found" );
+			return $term ? $term->term_id : '';
+		}
 		if ( strpos( $value, '@url:' ) === 0 ) {
 			$ref = substr( $value, 5 );
 			if ( $ref === 'home' ) return home_url( '/' );
