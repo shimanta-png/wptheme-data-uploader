@@ -1,0 +1,318 @@
+<?php
+if ( ! defined( 'ABSPATH' ) ) exit;
+
+class WPTDU_Importer {
+	private $overwrite;
+	private $dir   = '';
+	private $log   = array();
+	private $media = array(); // filename => attachment ID (false = failed)
+	private $posts = array(); // "type/slug" => array( id, write )
+
+	const IMAGE_EXT = array( 'jpg', 'jpeg', 'png', 'gif', 'webp' );
+
+	public function __construct( $overwrite = false ) {
+		$this->overwrite = (bool) $overwrite;
+	}
+
+	private function say( $level, $msg ) { $this->log[] = array( $level, $msg ); }
+
+	public function run_zip( $zip_path ) {
+		if ( ! function_exists( 'update_field' ) ) {
+			$this->say( 'error', 'ACF Pro is not active. Nothing was imported.' );
+			return $this->log;
+		}
+		if ( ! class_exists( 'ZipArchive' ) ) {
+			$this->say( 'error', 'The PHP zip extension is not enabled on this server.' );
+			return $this->log;
+		}
+		$this->dir = trailingslashit( get_temp_dir() ) . 'wptdu-' . wp_generate_password( 12, false );
+		wp_mkdir_p( $this->dir );
+		try {
+			if ( $this->extract( $zip_path ) ) $this->run();
+		} finally {
+			$this->rmdir( $this->dir );
+		}
+		return $this->log;
+	}
+
+	/** Extract only .json and image files, never anything executable. */
+	private function extract( $zip_path ) {
+		$zip = new ZipArchive();
+		if ( $zip->open( $zip_path ) !== true ) {
+			$this->say( 'error', 'Could not open the zip file.' );
+			return false;
+		}
+		for ( $i = 0; $i < $zip->numFiles; $i++ ) {
+			$name = $zip->getNameIndex( $i );
+			if ( substr( $name, -1 ) === '/' || strpos( $name, '__MACOSX' ) === 0 ) continue;
+			if ( validate_file( $name ) !== 0 || $name[0] === '/' || strpos( $name, '\\' ) !== false ) {
+				$this->say( 'warn', "Unsafe path ignored: $name" );
+				continue;
+			}
+			$ext = strtolower( pathinfo( $name, PATHINFO_EXTENSION ) );
+			if ( $ext !== 'json' && ! in_array( $ext, self::IMAGE_EXT, true ) ) {
+				$this->say( 'warn', "File type not allowed, ignored: $name" );
+				continue;
+			}
+			$target = $this->dir . '/' . $name;
+			wp_mkdir_p( dirname( $target ) );
+			file_put_contents( $target, $zip->getFromIndex( $i ) );
+		}
+		$zip->close();
+		// Allow the zip to contain one wrapping folder.
+		if ( ! file_exists( $this->dir . '/site.json' ) ) {
+			$found = glob( $this->dir . '/*/site.json' );
+			if ( count( $found ) !== 1 ) {
+				$this->say( 'error', 'site.json was not found in the zip.' );
+				return false;
+			}
+			$this->base = dirname( $found[0] );
+		} else {
+			$this->base = $this->dir;
+		}
+		return true;
+	}
+	private $base = '';
+
+	private function json( $path ) {
+		if ( ! file_exists( $path ) ) return null;
+		$data = json_decode( file_get_contents( $path ), true );
+		if ( ! is_array( $data ) ) {
+			$this->say( 'error', basename( $path ) . ': invalid JSON (' . json_last_error_msg() . ')' );
+			return false;
+		}
+		return $data;
+	}
+
+	private function run() {
+		// Read and validate everything first, so a broken file stops the import before any write.
+		$site    = $this->json( $this->base . '/site.json' );
+		$options = $this->json( $this->base . '/options.json' );
+		$menus   = $this->json( $this->base . '/menus.json' );
+		$items   = array();
+		$bad     = $site === false || $options === false || $menus === false;
+		foreach ( glob( $this->base . '/content/*.json' ) as $file ) {
+			$data = $this->json( $file );
+			if ( $data === false ) { $bad = true; continue; }
+			foreach ( isset( $data['slug'] ) ? array( $data ) : $data as $item ) {
+				if ( empty( $item['type'] ) || empty( $item['slug'] ) || empty( $item['title'] ) ) {
+					$this->say( 'error', basename( $file ) . ': every item needs "type", "slug" and "title".' );
+					$bad = true;
+				} elseif ( ! post_type_exists( $item['type'] ) ) {
+					$this->say( 'error', basename( $file ) . ": post type \"{$item['type']}\" is not registered. Is the right theme active?" );
+					$bad = true;
+				} else {
+					$items[] = $item;
+				}
+			}
+		}
+		if ( $bad ) { $this->say( 'error', 'Fix the errors above. Nothing was imported.' ); return; }
+
+		// Pass 1: create all posts, so they can reference each other.
+		foreach ( $items as $item ) $this->upsert_post( $item );
+
+		// Front page must be set before fields, because ACF location rules can depend on it.
+		$this->apply_site( $site );
+
+		// Pass 2: content, images, ACF fields.
+		foreach ( $items as $item ) $this->fill_post( $item );
+
+		if ( $options ) $this->fill_options( $options );
+		if ( $menus ) $this->fill_menus( $menus );
+		flush_rewrite_rules();
+		$this->say( 'ok', 'Import finished.' );
+	}
+
+	private function upsert_post( $item ) {
+		$key   = $item['type'] . '/' . $item['slug'];
+		$found = get_posts( array(
+			'post_type' => $item['type'], 'name' => $item['slug'], 'numberposts' => 1,
+			'post_status' => array( 'publish', 'draft', 'private', 'pending', 'future' ),
+		) );
+		if ( $found ) {
+			$this->posts[ $key ] = array( $found[0]->ID, $this->overwrite );
+			if ( ! $this->overwrite ) $this->say( 'skip', "$key already exists" );
+			return;
+		}
+		$id = wp_insert_post( array(
+			'post_type' => $item['type'], 'post_name' => $item['slug'],
+			'post_title' => wp_slash( $item['title'] ), 'post_status' => $item['status'] ?? 'publish',
+		), true );
+		if ( is_wp_error( $id ) ) {
+			$this->say( 'error', "$key: " . $id->get_error_message() );
+			return;
+		}
+		$this->posts[ $key ] = array( $id, true );
+	}
+
+	private function fill_post( $item ) {
+		$key = $item['type'] . '/' . $item['slug'];
+		if ( empty( $this->posts[ $key ] ) || ! $this->posts[ $key ][1] ) return;
+		$id = $this->posts[ $key ][0];
+
+		wp_update_post( wp_slash( array(
+			'ID'           => $id,
+			'post_title'   => $item['title'],
+			'post_status'  => $item['status'] ?? 'publish',
+			'post_content' => (string) $this->resolve( $item['content'] ?? '' ),
+			'post_excerpt' => $item['excerpt'] ?? '',
+			'menu_order'   => (int) ( $item['menu_order'] ?? 0 ),
+		) ) );
+		if ( $item['type'] === 'page' ) {
+			update_post_meta( $id, '_wp_page_template', $item['template'] ?? 'default' );
+		}
+		if ( ! empty( $item['featured_image'] ) ) {
+			$img = $this->resolve( $item['featured_image'] );
+			if ( $img ) set_post_thumbnail( $id, $img );
+		}
+		if ( ! empty( $item['fields'] ) ) {
+			$map = $this->field_map( array( 'post_id' => $id ) );
+			foreach ( $item['fields'] as $name => $value ) {
+				if ( ! isset( $map[ $name ] ) ) {
+					$this->say( 'warn', "$key: no ACF field \"$name\" is assigned to this item" );
+					continue;
+				}
+				update_field( $map[ $name ], wp_slash( $this->resolve( $value ) ), $id );
+			}
+		}
+		$this->say( 'ok', $key );
+	}
+
+	/** Top-level field name => field key, for the field groups matching a location. */
+	private function field_map( $where ) {
+		$map = array();
+		foreach ( acf_get_field_groups( $where ) as $group ) {
+			foreach ( acf_get_fields( $group ) as $field ) {
+				if ( $field['name'] !== '' ) $map[ $field['name'] ] = $field['key'];
+			}
+		}
+		return $map;
+	}
+
+	private function fill_options( $options ) {
+		$map = array();
+		foreach ( (array) acf_get_options_pages() as $page ) {
+			$map += $this->field_map( array( 'options_page' => $page['menu_slug'] ) );
+		}
+		$written = 0;
+		foreach ( $options as $name => $value ) {
+			if ( ! isset( $map[ $name ] ) ) {
+				$this->say( 'warn', "options: no ACF field \"$name\" on any options page" );
+				continue;
+			}
+			$current = get_field( $name, 'option', false );
+			if ( ! $this->overwrite && $current !== null && $current !== false && $current !== '' && $current !== array() ) continue;
+			update_field( $map[ $name ], wp_slash( $this->resolve( $value ) ), 'option' );
+			$written++;
+		}
+		$this->say( 'ok', "options: $written field(s) written" );
+	}
+
+	private function apply_site( $site ) {
+		foreach ( array( 'front_page' => 'page_on_front', 'posts_page' => 'page_for_posts' ) as $k => $opt ) {
+			if ( empty( $site[ $k ] ) || ( get_option( $opt ) && ! $this->overwrite ) ) continue;
+			$id = $this->find_id( 'page/' . $site[ $k ] );
+			if ( ! $id ) { $this->say( 'warn', "site.json: page \"{$site[$k]}\" not found for $k" ); continue; }
+			update_option( $opt, $id );
+			update_option( 'show_on_front', 'page' );
+		}
+		foreach ( array( 'blogname', 'blogdescription' ) as $opt ) {
+			if ( $this->overwrite && isset( $site[ $opt ] ) ) update_option( $opt, sanitize_text_field( $site[ $opt ] ) );
+		}
+	}
+
+	private function fill_menus( $menus ) {
+		$locations = get_theme_mod( 'nav_menu_locations', array() );
+		foreach ( $menus as $location => $menu ) {
+			$existing = wp_get_nav_menu_object( $menu['name'] );
+			if ( $existing && ! $this->overwrite ) {
+				$this->say( 'skip', "menu \"{$menu['name']}\" already exists" );
+				continue;
+			}
+			if ( $existing ) wp_delete_nav_menu( $existing->term_id );
+			$menu_id = wp_create_nav_menu( $menu['name'] );
+			if ( is_wp_error( $menu_id ) ) { $this->say( 'error', $menu_id->get_error_message() ); continue; }
+			$this->add_menu_items( $menu_id, $menu['items'] ?? array(), 0 );
+			$locations[ $location ] = $menu_id;
+			$this->say( 'ok', "menu \"{$menu['name']}\" => $location" );
+		}
+		set_theme_mod( 'nav_menu_locations', $locations );
+	}
+
+	private function add_menu_items( $menu_id, $items, $parent ) {
+		foreach ( $items as $i => $it ) {
+			$args = array(
+				'menu-item-title' => $it['title'], 'menu-item-status' => 'publish',
+				'menu-item-parent-id' => $parent, 'menu-item-position' => 0,
+			);
+			$id = ! empty( $it['object'] ) ? $this->find_id( $it['object'] ) : 0;
+			if ( $id ) {
+				$args += array( 'menu-item-type' => 'post_type', 'menu-item-object' => get_post_type( $id ), 'menu-item-object-id' => $id );
+			} else {
+				$args += array( 'menu-item-type' => 'custom', 'menu-item-url' => $this->resolve( $it['url'] ?? '#' ) );
+			}
+			$item_id = wp_update_nav_menu_item( $menu_id, 0, $args );
+			if ( ! is_wp_error( $item_id ) && ! empty( $it['children'] ) ) $this->add_menu_items( $menu_id, $it['children'], $item_id );
+		}
+	}
+
+	private function find_id( $ref ) {
+		if ( isset( $this->posts[ $ref ] ) ) return $this->posts[ $ref ][0];
+		list( $type, $slug ) = array_pad( explode( '/', $ref, 2 ), 2, '' );
+		$found = get_posts( array( 'post_type' => $type, 'name' => $slug, 'numberposts' => 1, 'post_status' => 'any' ) );
+		return $found ? $found[0]->ID : 0;
+	}
+
+	/** Replace @media:, @id:, @url: tokens, recursively. */
+	private function resolve( $value ) {
+		if ( is_array( $value ) ) return array_map( array( $this, 'resolve' ), $value );
+		if ( ! is_string( $value ) ) return $value;
+		if ( strpos( $value, '@media:' ) === 0 ) return $this->import_media( substr( $value, 7 ) );
+		if ( strpos( $value, '@id:' ) === 0 ) return $this->find_id( substr( $value, 4 ) );
+		if ( strpos( $value, '@url:' ) === 0 ) {
+			$ref = substr( $value, 5 );
+			if ( $ref === 'home' ) return home_url( '/' );
+			$id = $this->find_id( $ref );
+			if ( ! $id ) { $this->say( 'warn', "link target \"$ref\" not found" ); return '#'; }
+			return get_permalink( $id );
+		}
+		return $value;
+	}
+
+	private function import_media( $name ) {
+		if ( array_key_exists( $name, $this->media ) ) return $this->media[ $name ] ?: '';
+		$path = $this->base . '/media/' . $name;
+		if ( validate_file( $name ) !== 0 || ! is_file( $path ) ) {
+			$this->say( 'warn', "media/$name not found in the zip" );
+			$this->media[ $name ] = false;
+			return '';
+		}
+		$hash  = md5_file( $path );
+		$found = get_posts( array( 'post_type' => 'attachment', 'post_status' => 'inherit', 'numberposts' => 1, 'fields' => 'ids', 'meta_key' => '_wptdu_hash', 'meta_value' => $hash ) );
+		if ( $found ) return $this->media[ $name ] = $found[0];
+
+		require_once ABSPATH . 'wp-admin/includes/file.php';
+		require_once ABSPATH . 'wp-admin/includes/media.php';
+		require_once ABSPATH . 'wp-admin/includes/image.php';
+		$tmp = wp_tempnam( basename( $name ) );
+		copy( $path, $tmp );
+		$id = media_handle_sideload( array( 'name' => basename( $name ), 'tmp_name' => $tmp ), 0 );
+		if ( is_wp_error( $id ) ) {
+			@unlink( $tmp );
+			$this->say( 'warn', "media/$name: " . $id->get_error_message() );
+			$this->media[ $name ] = false;
+			return '';
+		}
+		update_post_meta( $id, '_wptdu_hash', $hash );
+		return $this->media[ $name ] = $id;
+	}
+
+	private function rmdir( $dir ) {
+		if ( ! is_dir( $dir ) ) return;
+		foreach ( scandir( $dir ) as $f ) {
+			if ( $f === '.' || $f === '..' ) continue;
+			is_dir( "$dir/$f" ) ? $this->rmdir( "$dir/$f" ) : unlink( "$dir/$f" );
+		}
+		rmdir( $dir );
+	}
+}
