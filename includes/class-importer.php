@@ -10,6 +10,92 @@ class WPTDU_Importer {
 
 	const IMAGE_EXT = array( 'jpg', 'jpeg', 'png', 'gif', 'webp' );
 
+	const PLACEHOLDER_URL    = 'https://upload.wikimedia.org/wikipedia/commons/1/14/No_Image_Available.jpg';
+	const PLACEHOLDER_OPTION = 'wptheme_placeholder_id';
+	private $placeholder = null;
+
+	/** ID of the shared default image. Downloaded on first use, reused forever after. */
+	private function placeholder_id() {
+		if ( $this->placeholder !== null ) return $this->placeholder ?: '';
+
+		$id = (int) get_option( self::PLACEHOLDER_OPTION );
+		if ( $id && wp_attachment_is_image( $id ) ) return $this->placeholder = $id;
+
+		$found = get_posts( array( 'post_type' => 'attachment', 'post_status' => 'inherit', 'numberposts' => 1, 'fields' => 'ids', 'meta_key' => '_wptdu_placeholder', 'meta_value' => '1' ) );
+		if ( $found && wp_attachment_is_image( $found[0] ) ) {
+			update_option( self::PLACEHOLDER_OPTION, $found[0] );
+			return $this->placeholder = $found[0];
+		}
+
+		require_once ABSPATH . 'wp-admin/includes/file.php';
+		require_once ABSPATH . 'wp-admin/includes/media.php';
+		require_once ABSPATH . 'wp-admin/includes/image.php';
+
+		// Wikimedia rejects requests without a descriptive User-Agent.
+		$ua = function ( $args ) {
+			$args['user-agent'] = 'WPThemeDataUploader/1.2 (' . home_url( '/' ) . '; ' . get_option( 'admin_email' ) . ')';
+			return $args;
+		};
+		add_filter( 'http_request_args', $ua );
+		$tmp = download_url( self::PLACEHOLDER_URL, 60 );
+		remove_filter( 'http_request_args', $ua );
+
+		$id = is_wp_error( $tmp ) ? $tmp : media_handle_sideload( array( 'name' => 'no-image-available.jpg', 'tmp_name' => $tmp ), 0 );
+		if ( is_wp_error( $id ) ) {
+			if ( ! is_wp_error( $tmp ) ) @unlink( $tmp );
+			$this->say( 'error', 'Default image could not be downloaded: ' . $id->get_error_message() . '. Image fields are left empty; run the import again with "Overwrite" once this is fixed.' );
+			$this->placeholder = false;
+			return '';
+		}
+		update_post_meta( $id, '_wptdu_placeholder', '1' );
+		update_option( self::PLACEHOLDER_OPTION, $id );
+		$this->say( 'ok', "default image added to Media Library (ID $id)" );
+		return $this->placeholder = $id;
+	}
+
+	/** Put the default image into every empty image field, including inside repeaters, groups and flexible content. */
+	private function with_placeholder( $field, $value ) {
+		$type = $field['type'];
+		if ( $type === 'image' ) return $value ?: $this->placeholder_id();
+		if ( ! is_array( $value ) ) return $value;
+		if ( $type === 'group' ) return $this->fill_subfields( $field['sub_fields'], $value );
+		if ( $type === 'repeater' || $type === 'flexible_content' ) {
+			foreach ( $value as $i => $row ) {
+				$subs = $type === 'repeater' ? $field['sub_fields'] : array();
+				foreach ( $field['layouts'] ?? array() as $layout ) {
+					if ( $layout['name'] === ( $row['acf_fc_layout'] ?? '' ) ) $subs = $layout['sub_fields'];
+				}
+				$value[ $i ] = $this->fill_subfields( $subs, $row );
+			}
+		}
+		return $value;
+	}
+
+	private function fill_subfields( $subs, $row ) {
+		foreach ( $subs as $sub ) {
+			$name = $sub['name'];
+			if ( array_key_exists( $name, $row ) ) $row[ $name ] = $this->with_placeholder( $sub, $row[ $name ] );
+			elseif ( $sub['type'] === 'image' ) $row[ $name ] = $this->placeholder_id();
+		}
+		return $row;
+	}
+
+	/** Write the given values, then give every remaining empty image field the default image. */
+	private function write_fields( $map, $values, $target, $label ) {
+		foreach ( $values as $name => $value ) {
+			if ( ! isset( $map[ $name ] ) ) {
+				$this->say( 'warn', "$label: no ACF field \"$name\" is assigned to this item" );
+				continue;
+			}
+			update_field( $map[ $name ]['key'], wp_slash( $this->with_placeholder( $map[ $name ], $this->resolve( $value ) ) ), $target );
+		}
+		foreach ( $map as $name => $field ) {
+			if ( $field['type'] !== 'image' || array_key_exists( $name, $values ) || get_field( $field['key'], $target, false ) ) continue;
+			$id = $this->placeholder_id();
+			if ( $id ) update_field( $field['key'], $id, $target );
+		}
+	}
+
 	public function __construct( $overwrite = false ) {
 		$this->overwrite = (bool) $overwrite;
 	}
@@ -150,13 +236,7 @@ class WPTDU_Importer {
 				);
 				$res = $existing ? wp_update_term( $existing->term_id, $tax, $args ) : wp_insert_term( $args['name'], $tax, $args );
 				if ( is_wp_error( $res ) ) { $this->say( 'error', "term $key: " . $res->get_error_message() ); continue; }
-				if ( ! empty( $t['fields'] ) ) {
-					$map = $this->field_map( array( 'taxonomy' => $tax ) );
-					foreach ( $t['fields'] as $name => $value ) {
-						if ( ! isset( $map[ $name ] ) ) { $this->say( 'warn', "term $key: no ACF field \"$name\"" ); continue; }
-						update_field( $map[ $name ], wp_slash( $this->resolve( $value ) ), 'term_' . $res['term_id'] );
-					}
-				}
+				$this->write_fields( $this->field_map( array( 'taxonomy' => $tax ) ), $t['fields'] ?? array(), 'term_' . $res['term_id'], "term $key" );
 				$this->say( 'ok', "term $key" );
 			}
 		}
@@ -200,8 +280,8 @@ class WPTDU_Importer {
 		if ( $item['type'] === 'page' ) {
 			update_post_meta( $id, '_wp_page_template', $item['template'] ?? 'default' );
 		}
-		if ( ! empty( $item['featured_image'] ) ) {
-			$img = $this->resolve( $item['featured_image'] );
+		if ( array_key_exists( 'featured_image', $item ) ) {
+			$img = $this->resolve( $item['featured_image'] ) ?: $this->placeholder_id();
 			if ( $img ) set_post_thumbnail( $id, $img );
 		}
 		foreach ( $item['terms'] ?? array() as $tax => $slugs ) {
@@ -213,25 +293,16 @@ class WPTDU_Importer {
 			}
 			if ( $ids ) wp_set_object_terms( $id, $ids, $tax );
 		}
-		if ( ! empty( $item['fields'] ) ) {
-			$map = $this->field_map( array( 'post_id' => $id ) );
-			foreach ( $item['fields'] as $name => $value ) {
-				if ( ! isset( $map[ $name ] ) ) {
-					$this->say( 'warn', "$key: no ACF field \"$name\" is assigned to this item" );
-					continue;
-				}
-				update_field( $map[ $name ], wp_slash( $this->resolve( $value ) ), $id );
-			}
-		}
+		$this->write_fields( $this->field_map( array( 'post_id' => $id ) ), $item['fields'] ?? array(), $id, $key );
 		$this->say( 'ok', $key );
 	}
 
-	/** Top-level field name => field key, for the field groups matching a location. */
+	/** Top-level field name => field definition, for the field groups matching a location. */
 	private function field_map( $where ) {
 		$map = array();
 		foreach ( acf_get_field_groups( $where ) as $group ) {
 			foreach ( acf_get_fields( $group ) as $field ) {
-				if ( $field['name'] !== '' ) $map[ $field['name'] ] = $field['key'];
+				if ( $field['name'] !== '' ) $map[ $field['name'] ] = $field;
 			}
 		}
 		return $map;
@@ -250,9 +321,10 @@ class WPTDU_Importer {
 			}
 			$current = get_field( $name, 'option', false );
 			if ( ! $this->overwrite && $current !== null && $current !== false && $current !== '' && $current !== array() ) continue;
-			update_field( $map[ $name ], wp_slash( $this->resolve( $value ) ), 'option' );
+			update_field( $map[ $name ]['key'], wp_slash( $this->with_placeholder( $map[ $name ], $this->resolve( $value ) ) ), 'option' );
 			$written++;
 		}
+		$this->write_fields( $map, array_intersect_key( array(), $map ), 'option', 'options' );
 		$this->say( 'ok', "options: $written field(s) written" );
 	}
 
@@ -334,12 +406,12 @@ class WPTDU_Importer {
 	}
 
 	private function import_media( $name ) {
-		if ( array_key_exists( $name, $this->media ) ) return $this->media[ $name ] ?: '';
+		if ( $name === 'placeholder' ) return $this->placeholder_id();
+		if ( array_key_exists( $name, $this->media ) ) return $this->media[ $name ] ?: $this->placeholder_id();
 		$path = $this->base . '/media/' . $name;
 		if ( validate_file( $name ) !== 0 || ! is_file( $path ) ) {
-			$this->say( 'warn', "media/$name not found in the zip" );
 			$this->media[ $name ] = false;
-			return '';
+			return $this->placeholder_id();
 		}
 		$hash  = md5_file( $path );
 		$found = get_posts( array( 'post_type' => 'attachment', 'post_status' => 'inherit', 'numberposts' => 1, 'fields' => 'ids', 'meta_key' => '_wptdu_hash', 'meta_value' => $hash ) );
