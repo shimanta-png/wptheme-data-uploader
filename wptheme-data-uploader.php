@@ -1,8 +1,8 @@
 <?php
 /**
  * Plugin Name: WPTheme Data Uploader
- * Description: Reads a zip of JSON files + media and feeds pages, custom post types, taxonomy terms, ACF fields, theme options and menus.
- * Version: 1.2.0
+ * Description: Reads a zip of JSON files + media and feeds pages, custom post types, taxonomy terms, WooCommerce products, ACF fields, theme options and menus.
+ * Version: 1.3.0
  * Requires PHP: 7.4
  * Author: Shimanta Das
  * Author URI: https://microcodes.in

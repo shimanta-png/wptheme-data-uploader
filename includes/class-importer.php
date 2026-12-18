@@ -10,6 +10,16 @@ class WPTDU_Importer {
 
 	const IMAGE_EXT = array( 'jpg', 'jpeg', 'png', 'gif', 'webp' );
 
+	// WooCommerce pages: page slug key => [ shortcode the theme templates need, option that stores the page ID ].
+	const WOO_PAGES = array(
+		'shop'     => array( '', 'woocommerce_shop_page_id' ),
+		'cart'     => array( '[woocommerce_cart]', 'woocommerce_cart_page_id' ),
+		'checkout' => array( '[woocommerce_checkout]', 'woocommerce_checkout_page_id' ),
+		'myaccount' => array( '[woocommerce_my_account]', 'woocommerce_myaccount_page_id' ),
+		'terms'    => array( '', 'woocommerce_terms_page_id' ),
+		'wishlist' => array( '[yith_wcwl_wishlist]', 'yith_wcwl_wishlist_page_id' ),
+	);
+
 	const PLACEHOLDER_URL    = 'https://upload.wikimedia.org/wikipedia/commons/1/14/No_Image_Available.jpg';
 	const PLACEHOLDER_OPTION = 'wptheme_placeholder_id';
 	private $placeholder = null;
@@ -180,7 +190,7 @@ class WPTDU_Importer {
 		$bad     = $site === false || $options === false || $menus === false || $terms === false;
 		foreach ( $terms ? array_keys( $terms ) : array() as $tax ) {
 			if ( ! taxonomy_exists( $tax ) ) {
-				$this->say( 'error', "terms.json: taxonomy \"$tax\" is not registered. Is the right theme active?" );
+				$this->say( 'error', "terms.json: taxonomy \"$tax\" is not registered. " . ( strpos( $tax, 'product_' ) === 0 ? 'Is WooCommerce active?' : 'Is the right theme active?' ) );
 				$bad = true;
 			}
 		}
@@ -192,7 +202,7 @@ class WPTDU_Importer {
 					$this->say( 'error', basename( $file ) . ': every item needs "type", "slug" and "title".' );
 					$bad = true;
 				} elseif ( ! post_type_exists( $item['type'] ) ) {
-					$this->say( 'error', basename( $file ) . ": post type \"{$item['type']}\" is not registered. Is the right theme active?" );
+					$this->say( 'error', basename( $file ) . ": post type \"{$item['type']}\" is not registered. " . ( $item['type'] === 'product' ? 'Is WooCommerce active?' : 'Is the right theme active?' ) );
 					$bad = true;
 				} else {
 					$items[] = $item;
@@ -236,6 +246,10 @@ class WPTDU_Importer {
 				);
 				$res = $existing ? wp_update_term( $existing->term_id, $tax, $args ) : wp_insert_term( $args['name'], $tax, $args );
 				if ( is_wp_error( $res ) ) { $this->say( 'error', "term $key: " . $res->get_error_message() ); continue; }
+				if ( $tax === 'product_cat' && array_key_exists( 'thumbnail', $t ) ) {
+					$thumb = $this->resolve( $t['thumbnail'] ) ?: $this->placeholder_id();
+					if ( $thumb ) update_term_meta( $res['term_id'], 'thumbnail_id', $thumb );
+				}
 				$this->write_fields( $this->field_map( array( 'taxonomy' => $tax ) ), $t['fields'] ?? array(), 'term_' . $res['term_id'], "term $key" );
 				$this->say( 'ok', "term $key" );
 			}
@@ -250,6 +264,7 @@ class WPTDU_Importer {
 		) );
 		if ( $found ) {
 			$this->posts[ $key ] = array( $found[0]->ID, $this->overwrite );
+			$this->woo_page( $item, $found[0]->ID );
 			if ( ! $this->overwrite ) $this->say( 'skip', "$key already exists" );
 			return;
 		}
@@ -262,6 +277,27 @@ class WPTDU_Importer {
 			return;
 		}
 		$this->posts[ $key ] = array( $id, true );
+		$this->woo_page( $item, $id );
+	}
+
+	/** "woo_page": "shop|cart|checkout|myaccount|terms|wishlist" marks a page as a WooCommerce page and makes sure it uses the shortcode. */
+	private function woo_page( $item, $id ) {
+		$kind = $item['woo_page'] ?? '';
+		if ( ! $kind ) return;
+		if ( ! isset( self::WOO_PAGES[ $kind ] ) ) {
+			$this->say( 'warn', "woo_page \"$kind\" is unknown (use shop, cart, checkout, myaccount, terms or wishlist)" );
+			return;
+		}
+		list( $shortcode, $option ) = self::WOO_PAGES[ $kind ];
+		if ( $kind === 'wishlist' ? ! defined( 'YITH_WCWL' ) : ! class_exists( 'WooCommerce' ) ) {
+			$this->say( 'warn', "page/{$item['slug']}: " . ( $kind === 'wishlist' ? 'YITH Wishlist' : 'WooCommerce' ) . ' is not active, page type not assigned' );
+			return;
+		}
+		update_option( $option, $id );
+		if ( $shortcode && strpos( (string) get_post_field( 'post_content', $id ), rtrim( $shortcode, ']' ) ) === false ) {
+			wp_update_post( array( 'ID' => $id, 'post_content' => $shortcode ) );
+			$this->say( 'ok', "page/{$item['slug']}: now uses $shortcode (the theme's WooCommerce templates only apply to the shortcode, not the block)" );
+		}
 	}
 
 	private function fill_post( $item ) {
@@ -273,15 +309,15 @@ class WPTDU_Importer {
 			'ID'           => $id,
 			'post_title'   => $item['title'],
 			'post_status'  => $item['status'] ?? 'publish',
-			'post_content' => (string) $this->resolve( $item['content'] ?? '' ),
-			'post_excerpt' => $item['excerpt'] ?? '',
+			'post_content' => (string) $this->resolve( $item['content'] ?? '' ) ?: ( self::WOO_PAGES[ $item['woo_page'] ?? '' ][0] ?? '' ),
+			'post_excerpt' => $item['excerpt'] ?? $item['short_description'] ?? '',
 			'menu_order'   => (int) ( $item['menu_order'] ?? 0 ),
 		) ) );
 		if ( $item['type'] === 'page' ) {
 			update_post_meta( $id, '_wp_page_template', $item['template'] ?? 'default' );
 		}
-		if ( array_key_exists( 'featured_image', $item ) ) {
-			$img = $this->resolve( $item['featured_image'] ) ?: $this->placeholder_id();
+		if ( array_key_exists( 'featured_image', $item ) || $item['type'] === 'product' ) {
+			$img = $this->resolve( $item['featured_image'] ?? '' ) ?: $this->placeholder_id();
 			if ( $img ) set_post_thumbnail( $id, $img );
 		}
 		foreach ( $item['terms'] ?? array() as $tax => $slugs ) {
@@ -294,7 +330,80 @@ class WPTDU_Importer {
 			if ( $ids ) wp_set_object_terms( $id, $ids, $tax );
 		}
 		$this->write_fields( $this->field_map( array( 'post_id' => $id ) ), $item['fields'] ?? array(), $id, $key );
+		if ( $item['type'] === 'product' ) $this->fill_product( $item, $id, $key );
 		$this->say( 'ok', $key );
+	}
+
+	/** Price, SKU, stock, gallery, attributes and variations, saved through WooCommerce's own product classes. */
+	private function fill_product( $item, $id, $key ) {
+		if ( ! class_exists( 'WC_Product_Simple' ) ) return;
+		$type = ( $item['product_type'] ?? 'simple' ) === 'variable' ? 'variable' : 'simple';
+		wp_set_object_terms( $id, $type, 'product_type' );
+		$product = $type === 'variable' ? new WC_Product_Variable( $id ) : new WC_Product_Simple( $id );
+
+		try {
+			if ( $type === 'simple' ) {
+				$product->set_regular_price( (string) ( $item['price'] ?? '' ) );
+				$product->set_sale_price( (string) ( $item['sale_price'] ?? '' ) );
+			}
+			if ( ! empty( $item['sku'] ) ) $product->set_sku( (string) $item['sku'] );
+			$product->set_featured( ! empty( $item['featured'] ) );
+			$product->set_virtual( ! empty( $item['virtual'] ) );
+			if ( isset( $item['weight'] ) ) $product->set_weight( (string) $item['weight'] );
+			if ( array_key_exists( 'stock_quantity', $item ) && $item['stock_quantity'] !== null ) {
+				$product->set_manage_stock( true );
+				$product->set_stock_quantity( (int) $item['stock_quantity'] );
+			}
+			$product->set_stock_status( $item['stock_status'] ?? 'instock' );
+			$product->set_catalog_visibility( 'visible' );
+
+			$gallery = array();
+			foreach ( (array) ( $item['gallery'] ?? array() ) as $img ) {
+				$gid = $this->resolve( $img ) ?: $this->placeholder_id();
+				if ( $gid ) $gallery[] = (int) $gid;
+			}
+			$product->set_gallery_image_ids( $gallery );
+
+			$attributes = array();
+			foreach ( (array) ( $item['attributes'] ?? array() ) as $pos => $a ) {
+				$attr = new WC_Product_Attribute();
+				$attr->set_id( 0 );
+				$attr->set_name( $a['name'] );
+				$attr->set_options( array_map( 'strval', (array) $a['options'] ) );
+				$attr->set_position( $pos );
+				$attr->set_visible( $a['visible'] ?? true );
+				$attr->set_variation( $type === 'variable' && ( $a['variation'] ?? true ) );
+				$attributes[] = $attr;
+			}
+			$product->set_attributes( $attributes );
+			$product->save();
+		} catch ( Exception $e ) {
+			$this->say( 'error', "$key: " . $e->getMessage() );
+			return;
+		}
+
+		if ( $type !== 'variable' ) return;
+		foreach ( $product->get_children() as $child_id ) wp_delete_post( $child_id, true );
+		foreach ( (array) ( $item['variations'] ?? array() ) as $v ) {
+			try {
+				$variation = new WC_Product_Variation();
+				$variation->set_parent_id( $id );
+				$attrs = array();
+				foreach ( (array) $v['attributes'] as $name => $value ) $attrs[ sanitize_title( $name ) ] = (string) $value;
+				$variation->set_attributes( $attrs );
+				$variation->set_regular_price( (string) ( $v['price'] ?? '' ) );
+				$variation->set_sale_price( (string) ( $v['sale_price'] ?? '' ) );
+				if ( ! empty( $v['sku'] ) ) $variation->set_sku( (string) $v['sku'] );
+				$variation->set_stock_status( $v['stock_status'] ?? 'instock' );
+				$vimg = $this->resolve( $v['image'] ?? '' ) ?: $this->placeholder_id();
+				if ( $vimg ) $variation->set_image_id( (int) $vimg );
+				$variation->save();
+			} catch ( Exception $e ) {
+				$this->say( 'error', "$key variation: " . $e->getMessage() );
+			}
+		}
+		WC_Product_Variable::sync( $id );
+		wc_delete_product_transients( $id );
 	}
 
 	/** Top-level field name => field definition, for the field groups matching a location. */
@@ -335,6 +444,17 @@ class WPTDU_Importer {
 			if ( ! $id ) { $this->say( 'warn', "site.json: page \"{$site[$k]}\" not found for $k" ); continue; }
 			update_option( $opt, $id );
 			update_option( 'show_on_front', 'page' );
+		}
+		if ( ! empty( $site['woocommerce'] ) && class_exists( 'WooCommerce' ) ) {
+			if ( $this->overwrite || ! get_option( 'wptdu_woo_options_done' ) ) {
+				foreach ( (array) $site['woocommerce'] as $opt => $value ) {
+					if ( strpos( $opt, 'woocommerce_' ) === 0 ) update_option( $opt, is_array( $value ) ? $value : (string) $value );
+				}
+				update_option( 'wptdu_woo_options_done', 1 );
+				$this->say( 'ok', 'WooCommerce settings applied' );
+			} else {
+				$this->say( 'skip', 'WooCommerce settings were applied on an earlier import' );
+			}
 		}
 		foreach ( array( 'blogname', 'blogdescription' ) as $opt ) {
 			if ( $this->overwrite && isset( $site[ $opt ] ) ) update_option( $opt, sanitize_text_field( $site[ $opt ] ) );
